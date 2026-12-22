@@ -1,5 +1,4 @@
 import 'package:flutter/foundation.dart' hide Category;
-import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../models/product.dart';
 import '../models/category.dart';
