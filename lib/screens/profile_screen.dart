@@ -54,9 +54,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final isDark = theme.brightness == Brightness.dark;
 
     final isLoggedIn = AuthService.isAuthenticated;
-    final userName = _liveProfile?['name'] ?? (isLoggedIn ? (AuthService.currentUser?.email ?? 'Customer') : settings.userProfile.name);
-    final userEmail = _liveProfile?['email'] ?? (isLoggedIn ? (AuthService.currentUser?.email ?? '') : settings.userProfile.email);
-    final userPhone = _liveProfile?['phone'] ?? (isLoggedIn ? '' : settings.userProfile.phone);
+    final authUser = AuthService.currentUser;
+    final authEmail = authUser?.email ?? '';
+    final authPhone = authUser?.phone ?? '';
+    final userName = _liveProfile?['name'] ??
+        (isLoggedIn
+            ? (authEmail.isNotEmpty
+                ? authEmail
+                : (authPhone.isNotEmpty ? authPhone : 'Customer'))
+            : settings.userProfile.name);
+    final userEmail = _liveProfile?['email'] ??
+        (isLoggedIn ? authEmail : settings.userProfile.email);
+    final userPhone = _liveProfile?['phone'] ??
+        (isLoggedIn ? authPhone : settings.userProfile.phone);
     final userRole = _liveProfile?['role'] ?? 'customer';
     final isAdmin = userRole == 'admin';
 

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../config/store_config.dart';
@@ -123,6 +124,9 @@ class StoreImageWidget extends StatelessWidget {
           return _buildPlaceholder(context);
         },
       );
+    } else if (kIsWeb) {
+      _recordError(context, resolved, 'Local file images are not supported on web');
+      content = _buildPlaceholder(context);
     } else {
       final file = File(resolved);
       if (file.existsSync()) {

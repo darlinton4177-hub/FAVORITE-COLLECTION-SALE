@@ -32,6 +32,7 @@ class LocalStorageService {
   }
 
   static Future<String> saveImagePermanently(String sourcePath) async {
+    if (kIsWeb) return sourcePath;
     try {
       final file = File(sourcePath);
       if (!await file.exists()) {

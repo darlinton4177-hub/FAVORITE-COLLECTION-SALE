@@ -105,13 +105,15 @@ class SupabaseStoreService {
   // ─── WRITE: Products ─────────────────────────────────────────────────────────
 
   static Future<void> insertProduct(Product product) async {
-    await _client!.from('products').insert(_productToSupabaseJson(product));
+    await _client!
+        .from('products')
+        .insert(_productToSupabaseJson(product, includeSlug: true));
   }
 
   static Future<void> updateProduct(Product product) async {
     await _client!
         .from('products')
-        .update(_productToSupabaseJson(product))
+        .update(_productToSupabaseJson(product, includeId: false))
         .eq('id', product.id);
   }
 
@@ -122,13 +124,15 @@ class SupabaseStoreService {
   // ─── WRITE: Categories ───────────────────────────────────────────────────────
 
   static Future<void> insertCategory(Category category) async {
-    await _client!.from('categories').insert(_categoryToSupabaseJson(category));
+    await _client!
+        .from('categories')
+        .insert(_categoryToSupabaseJson(category, includeSlug: true));
   }
 
   static Future<void> updateCategory(Category category) async {
     await _client!
         .from('categories')
-        .update(_categoryToSupabaseJson(category))
+        .update(_categoryToSupabaseJson(category, includeId: false))
         .eq('id', category.id);
   }
 
@@ -145,7 +149,7 @@ class SupabaseStoreService {
   static Future<void> updateBanner(BannerItem banner) async {
     await _client!
         .from('banners')
-        .update(_bannerToSupabaseJson(banner))
+        .update(_bannerToSupabaseJson(banner, includeId: false))
         .eq('id', banner.id);
   }
 
@@ -157,8 +161,8 @@ class SupabaseStoreService {
 
   static Future<String?> insertOrder(Order order) async {
     final userId = _client?.auth.currentUser?.id;
-    final data = {
-      'id': order.id,
+    final data = <String, dynamic>{
+      'order_number': order.id,
       'user_id': userId,
       'customer_name': order.customerName,
       'customer_email': order.customerEmail,
@@ -170,11 +174,37 @@ class SupabaseStoreService {
       'shipping_fee': order.shippingFee,
       'tax': order.tax,
       'total': order.total,
-      'status': order.status.name,
-      'items': order.items.map((e) => e.toJson()).toList(),
+      'status': order.status.index,
+      'currency': 'NGN',
+      'charged_currency': 'NGN',
+      'charged_amount': order.total,
+      'exchange_rate': 1.0,
     };
+    if (_isUuid(order.id)) {
+      data['id'] = order.id;
+    }
     try {
-      await _client!.from('orders').insert(data);
+      final inserted = await _client!
+          .from('orders')
+          .insert(data)
+          .select('id')
+          .single();
+      final orderUuid = inserted['id']?.toString();
+      if (orderUuid != null && order.items.isNotEmpty) {
+        final itemRows = order.items
+            .map((e) => {
+                  'order_id': orderUuid,
+                  'product_id': _isUuid(e.product.id) ? e.product.id : null,
+                  'product_title': e.product.title,
+                  'unit_price': e.product.price,
+                  'quantity': e.quantity,
+                  'selected_size': e.selectedSize,
+                  'selected_color': e.selectedColor,
+                  'total_price': e.totalPrice,
+                })
+            .toList();
+        await _client!.from('order_items').insert(itemRows);
+      }
       return null; // success
     } catch (e) {
       debugPrint('[SupabaseStore] insertOrder error: $e');
@@ -183,10 +213,18 @@ class SupabaseStoreService {
   }
 
   static Future<void> updateOrderStatus(String orderId, String status) async {
+    final statusCode = int.tryParse(status) ??
+        OrderStatus.values
+            .firstWhere(
+              (e) => e.name == status,
+              orElse: () => OrderStatus.processing,
+            )
+            .index;
+    final column = _isUuid(orderId) ? 'id' : 'order_number';
     await _client!
         .from('orders')
-        .update({'status': status})
-        .eq('id', orderId);
+        .update({'status': statusCode})
+        .eq(column, orderId);
   }
 
   static Future<List<Map<String, dynamic>>> fetchAllOrders() async {
@@ -199,8 +237,26 @@ class SupabaseStoreService {
 
   // ─── WRITE: Image Upload ─────────────────────────────────────────────────────
 
+  /// Uploads raw image bytes (web & mobile safe) and returns the public URL.
+  static Future<String?> uploadImageBytes(
+    Uint8List bytes,
+    String originalName,
+    String bucket,
+  ) async {
+    try {
+      final safeName = originalName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      final filename = 'img_${DateTime.now().millisecondsSinceEpoch}_$safeName';
+      await _client!.storage.from(bucket).uploadBinary(filename, bytes);
+      return _client!.storage.from(bucket).getPublicUrl(filename);
+    } catch (e) {
+      debugPrint('[SupabaseStore] uploadImageBytes error: $e');
+      return null;
+    }
+  }
+
   /// Uploads a local file to Supabase Storage and returns the public URL.
   static Future<String?> uploadImage(String localPath, String bucket) async {
+    if (kIsWeb) return null;
     try {
       final file = File(localPath);
       final filename = 'img_${DateTime.now().millisecondsSinceEpoch}_${file.uri.pathSegments.last}';
@@ -214,6 +270,22 @@ class SupabaseStoreService {
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────────────
+
+  static final RegExp _uuidRegex = RegExp(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+  );
+
+  static bool _isUuid(String value) => _uuidRegex.hasMatch(value.trim());
+
+  static String _slugify(String value, {String fallbackPrefix = 'item'}) {
+    final slug = value
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    if (slug.isNotEmpty) return slug;
+    return '$fallbackPrefix-${DateTime.now().millisecondsSinceEpoch}';
+  }
 
   /// Parse each row individually; skip bad rows, log the offending row + error.
   static List<T> _parseRows<T>(
@@ -234,41 +306,75 @@ class SupabaseStoreService {
     return result;
   }
 
-  static Map<String, dynamic> _productToSupabaseJson(Product p) => {
-    'id': p.id,
-    'title': p.title,
-    'description': p.description,
-    'category_id': p.categoryId,
-    'price': p.price,
-    'original_price': p.originalPrice,
-    'rating': p.rating,
-    'review_count': p.reviewCount,
-    'stock': p.stock,
-    'images': p.images,
-    'available_sizes': p.availableSizes,
-    'available_colors': p.availableColors,
-    'is_featured': p.isFeatured,
-    'is_flash_deal': p.isFlashDeal,
-    'badge': p.badge,
-    'specifications': p.specifications,
-    'is_active': true,
-  };
+  static Map<String, dynamic> _productToSupabaseJson(
+    Product p, {
+    bool includeId = true,
+    bool includeSlug = false,
+  }) {
+    final map = <String, dynamic>{
+      'title': p.title,
+      'description': p.description,
+      'category_id': _isUuid(p.categoryId) ? p.categoryId : null,
+      'price': p.price,
+      'original_price': p.originalPrice,
+      'rating': p.rating,
+      'review_count': p.reviewCount,
+      'stock': p.stock,
+      'images': p.images,
+      'available_sizes': p.availableSizes,
+      'available_colors': p.availableColors,
+      'is_featured': p.isFeatured,
+      'is_flash_deal': p.isFlashDeal,
+      'badge': p.badge,
+      'specifications': p.specifications,
+      'is_active': true,
+    };
+    if (includeId && _isUuid(p.id)) {
+      map['id'] = p.id;
+    }
+    if (includeSlug) {
+      map['slug'] =
+          '${_slugify(p.title, fallbackPrefix: 'prod')}-${DateTime.now().millisecondsSinceEpoch}';
+    }
+    return map;
+  }
 
-  static Map<String, dynamic> _categoryToSupabaseJson(Category c) => {
-    'id': c.id,
-    'name': c.name,
-    'description': c.description,
-    'image_path': c.imagePath,
-    'icon_code': c.iconData.codePoint,
-  };
+  static Map<String, dynamic> _categoryToSupabaseJson(
+    Category c, {
+    bool includeId = true,
+    bool includeSlug = false,
+  }) {
+    final map = <String, dynamic>{
+      'name': c.name,
+      'description': c.description,
+      'image_path': c.imagePath,
+      'icon_code': c.iconData.codePoint,
+    };
+    if (includeId && _isUuid(c.id)) {
+      map['id'] = c.id;
+    }
+    if (includeSlug) {
+      map['slug'] = _slugify(c.name, fallbackPrefix: 'cat');
+    }
+    return map;
+  }
 
-  static Map<String, dynamic> _bannerToSupabaseJson(BannerItem b) => {
-    'id': b.id,
-    'title': b.title,
-    'subtitle': b.subtitle,
-    'image_path': b.imagePath,
-    'target_category_id': b.targetCategoryId,
-    'badge': b.badge,
-    'is_active': true,
-  };
+  static Map<String, dynamic> _bannerToSupabaseJson(
+    BannerItem b, {
+    bool includeId = true,
+  }) {
+    final map = <String, dynamic>{
+      'title': b.title,
+      'subtitle': b.subtitle,
+      'image_path': b.imagePath,
+      'target_category_id':
+          _isUuid(b.targetCategoryId) ? b.targetCategoryId : null,
+      'badge': b.badge,
+      'is_active': true,
+    };
+    if (includeId && _isUuid(b.id)) {
+      map['id'] = b.id;
+    }
+    return map;
+  }
 }

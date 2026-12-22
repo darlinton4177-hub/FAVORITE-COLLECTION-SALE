@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' hide Category;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../models/product.dart';
@@ -348,9 +349,18 @@ class StoreProvider extends ChangeNotifier {
         imageQuality: 85,
       );
       if (file != null) {
-        final publicUrl = await SupabaseStoreService.uploadImage(file.path, bucket);
+        final bytes = await file.readAsBytes();
+        final fileName = file.name.isNotEmpty ? file.name : 'upload.jpg';
+        final publicUrl = await SupabaseStoreService.uploadImageBytes(
+          bytes,
+          fileName,
+          bucket,
+        );
         if (publicUrl != null) {
           return publicUrl;
+        }
+        if (kIsWeb) {
+          return null;
         }
         final savedPath = await LocalStorageService.saveImagePermanently(file.path);
         return savedPath;

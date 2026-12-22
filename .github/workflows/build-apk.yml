@@ -127,7 +127,7 @@ jobs:
             -H "Prefer: return=minimal" \
             -d "{
               \"version_code\": ${RUN_NUM},
-              \"version_name\": \"1.0.0+${RUN_NUM}\",
+              \"version_name\": \"1.0.1+${RUN_NUM}\",
               \"apk_url\": \"${APK_URL}\",
               \"release_notes\": \"Favorite Collection Sale Build #${RUN_NUM}. Includes real image resolution, in-app updates, and live backend synchronization.\",
               \"force_update\": false,
@@ -137,6 +137,7 @@ jobs:
   deploy-pages:
     name: Deploy to GitHub Pages
     needs: build
+    if: github.event.repository.has_pages == true
     runs-on: ubuntu-latest
     environment:
       name: github-pages
