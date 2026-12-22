@@ -25,7 +25,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final _formKey = GlobalKey<FormState>();
 
   // Text Controllers
-  final _otpIdentifierController = TextEditingController();
+  final _emailController = TextEditingController();
   final _otpCodeController = TextEditingController();
 
   // State
@@ -35,8 +35,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   // OTP State
   bool _isCodeSent = false;
-  String? _sentIdentifier;
-  bool _sentIsEmail = true;
+  String? _sentEmail;
   int _remainingDailyAttempts = AuthService.maxCodesPerDay;
 
   // Resend cooldown timer
@@ -46,7 +45,7 @@ class _AuthScreenState extends State<AuthScreen> {
   @override
   void dispose() {
     _cooldownTimer?.cancel();
-    _otpIdentifierController.dispose();
+    _emailController.dispose();
     _otpCodeController.dispose();
     super.dispose();
   }
@@ -81,17 +80,113 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
-  /// Send verification code with normalization, 3-per-day limit, and cooldown.
+  void _logOtpError(
+    String kind,
+    String uri, {
+    String? status,
+    String? code,
+    String? message,
+  }) {
+    if (!kDebugMode) return;
+    debugPrint(
+      '[AuthOTP] $kind uri=$uri status=${status ?? 'none'} '
+      'code=${code ?? 'none'} message=${message ?? ''}',
+    );
+  }
+
+  Future<void> _runOtpRequest(
+    Future<void> Function() action, {
+    required String endpoint,
+    bool isVerify = false,
+  }) async {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+      if (!isVerify) _successMessage = null;
+    });
+
+    try {
+      await action();
+    } on FormatException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } on AuthRetryableFetchException catch (e) {
+      _logOtpError(
+        'AuthRetryableFetchException',
+        endpoint,
+        status: e.statusCode,
+        code: e.code,
+        message: e.message,
+      );
+      if (!mounted) return;
+      setState(() => _errorMessage = AuthService.networkErrorMessage());
+    } on AuthException catch (e) {
+      _logOtpError(
+        'AuthException',
+        endpoint,
+        status: e.statusCode,
+        code: e.code,
+        message: e.message,
+      );
+      if (!isVerify) {
+        final cooldown = AuthService.cooldownFromAuthException(e);
+        if (cooldown != null) {
+          _startCooldown(cooldown);
+        }
+      }
+      if (!mounted) return;
+      setState(
+        () => _errorMessage = AuthService.mapAuthException(e, isVerify: isVerify),
+      );
+    } on ClientException catch (e) {
+      _logOtpError(
+        'ClientException',
+        (e.uri ?? endpoint).toString(),
+        status: 'none',
+        message: e.message,
+      );
+      if (!mounted) return;
+      setState(() => _errorMessage = AuthService.networkErrorMessage());
+    } on TimeoutException catch (e) {
+      _logOtpError(
+        'TimeoutException',
+        endpoint,
+        status: 'timeout',
+        message: e.message,
+      );
+      if (!mounted) return;
+      setState(() => _errorMessage = AuthService.networkErrorMessage());
+    } catch (e) {
+      _logOtpError(
+        'Unexpected(${e.runtimeType})',
+        endpoint,
+        message: e.toString(),
+      );
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = AuthService.isNetworkError(e)
+            ? AuthService.networkErrorMessage()
+            : (isVerify
+                ? 'Verification failed. Please check the code and try again.'
+                : 'Unable to send verification code right now. Please try again.');
+      });
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  /// Send 6-digit verification code to email with normalization, 3/day limit, and cooldown.
   Future<void> _handleSendOtp() async {
     if (_isLoading || _cooldownSeconds > 0) return;
 
-    final rawInput = _isCodeSent
-        ? (_sentIdentifier ?? _otpIdentifierController.text)
-        : _otpIdentifierController.text;
+    final rawEmail = _isCodeSent
+        ? (_sentEmail ?? _emailController.text)
+        : _emailController.text;
 
-    NormalizedOtpIdentifier normalized;
+    late final String normalizedEmail;
     try {
-      normalized = AuthService.normalizeOtpIdentifier(rawInput);
+      normalizedEmail = AuthService.normalizeEmail(rawEmail);
     } on FormatException catch (e) {
       setState(() {
         _errorMessage = e.message;
@@ -100,217 +195,77 @@ class _AuthScreenState extends State<AuthScreen> {
       return;
     }
 
-    FocusScope.of(context).unfocus();
-    setState(() {
-      _isLoading = true;
-      _errorMessage = null;
-      _successMessage = null;
-    });
+    await _runOtpRequest(
+      () async {
+        final result = await AuthService.sendVerificationCode(
+          email: normalizedEmail,
+        );
 
-    final isPhone = !normalized.isEmail;
-    try {
-      final result = await AuthService.sendVerificationCode(
-        identifier: normalized.value,
-      );
+        if (!mounted) return;
 
-      if (!mounted) return;
+        if (!result.isAllowed) {
+          setState(() {
+            _remainingDailyAttempts = result.remainingAttempts;
+            _errorMessage = result.errorMessage ??
+                'Limit reached: Maximum ${AuthService.maxCodesPerDay} verification codes per day.';
+          });
+          return;
+        }
 
-      if (!result.isAllowed) {
+        final target = result.normalizedEmail ?? normalizedEmail;
+        final isResend = _isCodeSent;
         setState(() {
+          _isCodeSent = true;
+          _sentEmail = target;
           _remainingDailyAttempts = result.remainingAttempts;
-          _errorMessage = result.errorMessage ??
-              'Limit reached: Maximum ${AuthService.maxCodesPerDay} verification codes per day.';
+          _successMessage = isResend
+              ? 'A new 6-digit verification code from ${StoreConfig.appName} has been sent to $target. Check your inbox (and spam folder) and enter the code below:'
+              : 'A 6-digit verification code from ${StoreConfig.appName} has been sent to $target. Check your inbox (and spam folder) and enter the code below:';
         });
-        return;
-      }
-
-      final target = result.normalizedIdentifier ?? normalized.value;
-      final isResend = _isCodeSent;
-      setState(() {
-        _isCodeSent = true;
-        _sentIdentifier = target;
-        _sentIsEmail = result.isEmail ?? normalized.isEmail;
-        _remainingDailyAttempts = result.remainingAttempts;
-        _successMessage = isResend
-            ? 'A new 6-digit verification code from ${StoreConfig.appName} has been sent to $target. Enter the code below:'
-            : 'A 6-digit verification code from ${StoreConfig.appName} has been sent to $target. Enter the code below:';
-      });
-      _startCooldown(AuthService.otpCooldownSeconds);
-    } on FormatException catch (e) {
-      if (!mounted) return;
-      setState(() => _errorMessage = e.message);
-    } on AuthRetryableFetchException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] AuthRetryableFetchException '
-          'uri=${AuthService.otpEndpoint} status=${e.statusCode} code=${e.code} message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.networkErrorMessage(isPhone: isPhone),
-      );
-    } on AuthException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] AuthException '
-          'uri=${AuthService.otpEndpoint} status=${e.statusCode} code=${e.code} message=${e.message}',
-        );
-      }
-      final cooldown = AuthService.cooldownFromAuthException(e);
-      if (cooldown != null) {
-        _startCooldown(cooldown);
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.mapAuthException(e, isPhone: isPhone),
-      );
-    } on ClientException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] ClientException '
-          'uri=${e.uri ?? AuthService.otpEndpoint} status=none message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.networkErrorMessage(isPhone: isPhone),
-      );
-    } on TimeoutException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] TimeoutException '
-          'uri=${AuthService.otpEndpoint} status=timeout message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.networkErrorMessage(isPhone: isPhone),
-      );
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] Unexpected error '
-          'uri=${AuthService.otpEndpoint} type=${e.runtimeType} error=$e',
-        );
-      }
-      if (!mounted) return;
-      setState(() {
-        _errorMessage = AuthService.isNetworkError(e)
-            ? AuthService.networkErrorMessage(isPhone: isPhone)
-            : 'Unable to send verification code right now. Please try again.';
-      });
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
+        _startCooldown(AuthService.otpCooldownSeconds);
+      },
+      endpoint: AuthService.otpEndpoint,
+    );
   }
 
-  /// Verify 6-digit OTP code using `OtpType.email` or `OtpType.sms`.
+  /// Verify 6-digit OTP code using `OtpType.email`.
   Future<void> _handleVerifyOtp() async {
     if (_isLoading) return;
 
-    final rawIdentifier = _sentIdentifier ?? _otpIdentifierController.text;
+    final rawEmail = _sentEmail ?? _emailController.text;
     final token = _otpCodeController.text.trim();
 
     if (!RegExp(r'^\d{6}$').hasMatch(token)) {
       setState(
-        () => _errorMessage = 'Please enter the complete 6-digit verification code.',
+        () => _errorMessage =
+            'Please enter the complete 6-digit verification code.',
       );
       return;
     }
 
-    FocusScope.of(context).unfocus();
-    setState(() {
-      _isLoading = true;
-      _errorMessage = null;
-    });
+    await _runOtpRequest(
+      () async {
+        final res = await AuthService.verifyOtpCode(
+          email: rawEmail,
+          token: token,
+        );
 
-    final isPhone = !_sentIsEmail;
-    try {
-      final res = await AuthService.verifyOtpCode(
-        identifier: rawIdentifier,
-        token: token,
-      );
+        if (!mounted) return;
 
-      if (!mounted) return;
-
-      if (res.session != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Verified and signed in successfully!')),
-        );
-        _onSuccess();
-      } else {
-        setState(
-          () => _errorMessage = 'Invalid or expired code. Please try again.',
-        );
-      }
-    } on FormatException catch (e) {
-      if (!mounted) return;
-      setState(() => _errorMessage = e.message);
-    } on AuthRetryableFetchException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] AuthRetryableFetchException '
-          'uri=${AuthService.verifyEndpoint} status=${e.statusCode} code=${e.code} message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.networkErrorMessage(isPhone: isPhone),
-      );
-    } on AuthException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] AuthException '
-          'uri=${AuthService.verifyEndpoint} status=${e.statusCode} code=${e.code} message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.mapAuthException(
-          e,
-          isPhone: isPhone,
-          isVerify: true,
-        ),
-      );
-    } on ClientException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] ClientException '
-          'uri=${e.uri ?? AuthService.verifyEndpoint} status=none message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.networkErrorMessage(isPhone: isPhone),
-      );
-    } on TimeoutException catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] TimeoutException '
-          'uri=${AuthService.verifyEndpoint} status=timeout message=${e.message}',
-        );
-      }
-      if (!mounted) return;
-      setState(
-        () => _errorMessage = AuthService.networkErrorMessage(isPhone: isPhone),
-      );
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          '[AuthOTP] Unexpected error '
-          'uri=${AuthService.verifyEndpoint} type=${e.runtimeType} error=$e',
-        );
-      }
-      if (!mounted) return;
-      setState(() {
-        _errorMessage = AuthService.isNetworkError(e)
-            ? AuthService.networkErrorMessage(isPhone: isPhone)
-            : 'Verification failed. Please check the code and try again.';
-      });
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
+        if (res.session != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Verified and signed in successfully!')),
+          );
+          _onSuccess();
+        } else {
+          setState(
+            () => _errorMessage = 'Invalid or expired code. Please try again.',
+          );
+        }
+      },
+      endpoint: AuthService.verifyEndpoint,
+      isVerify: true,
+    );
   }
 
   @override
@@ -355,7 +310,7 @@ class _AuthScreenState extends State<AuthScreen> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Enter your email or phone number to receive a 6-digit verification code from Favorite Collection.',
+                'Enter your email address to receive a 6-digit verification code from Favorite Collection.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,
@@ -412,18 +367,19 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
-              // Step 1: Input Identifier
+              // Step 1: Email Input
               if (!_isCodeSent) ...[
                 TextFormField(
-                  controller: _otpIdentifierController,
+                  controller: _emailController,
                   enabled: !_isLoading,
                   keyboardType: TextInputType.emailAddress,
+                  autofillHints: const [AutofillHints.email],
                   textInputAction: TextInputAction.done,
                   onFieldSubmitted: (_) => _handleSendOtp(),
                   decoration: const InputDecoration(
-                    labelText: 'Email Address or Phone Number',
-                    hintText: 'name@example.com or 09055230337',
-                    prefixIcon: Icon(Icons.person_pin_rounded),
+                    labelText: 'Email Address',
+                    hintText: 'name@gmail.com',
+                    prefixIcon: Icon(Icons.email_outlined),
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -434,7 +390,7 @@ class _AuthScreenState extends State<AuthScreen> {
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
-                        'Security Rule: Maximum ${AuthService.maxCodesPerDay} verification codes per email or phone per day.',
+                        'Security Rule: Maximum ${AuthService.maxCodesPerDay} verification codes per email per day.',
                         style: TextStyle(
                           fontSize: 11,
                           color: isDark ? Colors.white38 : Colors.grey.shade600,
@@ -511,13 +467,13 @@ class _AuthScreenState extends State<AuthScreen> {
                           : () {
                               setState(() {
                                 _isCodeSent = false;
-                                _sentIdentifier = null;
+                                _sentEmail = null;
                                 _otpCodeController.clear();
                                 _errorMessage = null;
                                 _successMessage = null;
                               });
                             },
-                      child: const Text('Change Email / Phone', style: TextStyle(fontSize: 12)),
+                      child: const Text('Change Email', style: TextStyle(fontSize: 12)),
                     ),
                   ],
                 ),
